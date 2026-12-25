@@ -1,21 +1,32 @@
 export interface Metrics {
+  totalNdrs: number;
   contacted: number;
+  responded: number;
+  respondedPct: number;
   resolved: number;
+  pending: number;
   rescued: number;
+  scheduledReattempt: number;
+  delivered: number;
+  reattemptDeliverySuccessRate: number | null;
   rtoConfirmed: number;
   optedOut: number;
   handedToOps: number;
+  failedWrites: number;
   rescuedPct: number;
   resolvedPct: number;
   medianTimeToResolveMin: number;
   totalCostInr: number;
+  costIsEstimated: boolean;
   costPerRescuedInr: number;
   freightSavedInr: number;
   totalIdempotencyWrites: number;
   reconciledWrites: number;
+  failedIdempotencyWrites: number;
   safetyBlocks: number;
   byStatus: Record<string, number>;
   byLanguage: Record<string, number>;
+  bySource: Record<string, number>;
 }
 
 export interface ConversationRow {
@@ -87,7 +98,9 @@ export interface VoiceCallItem {
   conversation_id: string;
   awb: string;
   language: string;
+  mode?: 'simulated_demo' | 'twilio_real';
   status: string;
+  provider_call_sid?: string | null;
   transcript: string;
   duration_sec: number;
   cost_inr: number;

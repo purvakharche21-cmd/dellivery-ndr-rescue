@@ -186,11 +186,11 @@ export const OpsConsole: React.FC<{ onOpenChat?: (convId: string) => void }> = (
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
-        <KpiCard label="Contacted" value={metrics?.contacted ?? '—'} sub={`${metrics?.resolved ?? 0} resolved`} icon={<Activity className="h-4 w-4 text-sky-600" />} />
+        <KpiCard label="Contacted" value={metrics?.contacted ?? '—'} sub={`${metrics?.responded ?? 0} replied · ${metrics?.resolved ?? 0} resolved`} icon={<Activity className="h-4 w-4 text-sky-600" />} />
         <KpiCard
-          label="Rescued %"
+          label="Rescued (Sched.)"
           value={`${metrics?.rescuedPct ?? 0}%`}
-          sub={`${metrics?.rescued ?? 0} saved from RTO`}
+          sub={`${metrics?.rescued ?? 0} actioned · ${metrics?.delivered ?? 0} deliv.`}
           icon={<CheckCircle2 className="h-4 w-4 text-emerald-600" />}
           accent="emerald"
         />
@@ -201,14 +201,14 @@ export const OpsConsole: React.FC<{ onOpenChat?: (convId: string) => void }> = (
           icon={<Clock className="h-4 w-4 text-indigo-600" />}
         />
         <KpiCard
-          label="₹ / Rescued"
+          label="Est. ₹ / Rescued"
           value={`₹${metrics?.costPerRescuedInr ?? 0}`}
           sub="Finance cap: ₹10"
           icon={<ShieldCheck className="h-4 w-4 text-emerald-600" />}
           accent={(metrics?.costPerRescuedInr ?? 0) <= 10 ? 'emerald' : 'amber'}
         />
         <KpiCard
-          label="Freight Saved"
+          label="Est. Freight Saved"
           value={`₹${(metrics?.freightSavedInr ?? 0).toLocaleString('en-IN')}`}
           sub="Avg ₹175 / RTO"
           icon={<Activity className="h-4 w-4 text-orange-600" />}
@@ -216,7 +216,7 @@ export const OpsConsole: React.FC<{ onOpenChat?: (convId: string) => void }> = (
         <KpiCard
           label="Safety & Idem."
           value={`${metrics?.totalIdempotencyWrites ?? 0} writes`}
-          sub={`${metrics?.safetyBlocks ?? 0} blocks · ${metrics?.optedOut ?? 0} STOP`}
+          sub={`${metrics?.reconciledWrites ?? 0} rec. · ${metrics?.failedIdempotencyWrites ?? 0} fail · ${metrics?.optedOut ?? 0} STOP`}
           icon={<ShieldAlert className="h-4 w-4 text-rose-600" />}
         />
       </div>
@@ -573,7 +573,9 @@ export const OpsConsole: React.FC<{ onOpenChat?: (convId: string) => void }> = (
                   <PhoneCall className="h-5 w-5" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-slate-900">Simulated Outbound AI Voice Call</h3>
+                  <h3 className="font-bold text-slate-900">
+                    {voiceModal.mode === 'twilio_real' ? 'Twilio Outbound Voice Call' : 'Simulated Outbound AI Voice Call (Demo)'}
+                  </h3>
                   <p className="text-xs text-slate-500">
                     {voiceModal.awb} · {LANG_LABEL[voiceModal.language]} · {voiceModal.duration_sec}s · ₹{voiceModal.cost_inr}
                   </p>
