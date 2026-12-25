@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-server/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+
+# Local runtime DB & logs
+data/ndr_rescue.db
+data/ndr_rescue.db-shm
+data/ndr_rescue.db-wal
+data/ndr_rescue.json
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
