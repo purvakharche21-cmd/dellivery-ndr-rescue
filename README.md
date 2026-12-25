@@ -117,8 +117,19 @@ By default `REQUIRE_OPS_AUTH=false` so evaluators can open the live link directl
 
 ## Project Docs
 
-- [`docs/discovery.md`](docs/discovery.md) — M1 Discovery Note (≤ 2 pages) + Walkthrough prep
+- [`docs/discovery.md`](docs/discovery.md) — M1 Discovery Note (≤ 2 pages)
+- [`docs/requirement-traceability.md`](docs/requirement-traceability.md) — Requirement-by-requirement traceability matrix (M1–M6, G1–G2, Bonus)
+- [`docs/testing-report.md`](docs/testing-report.md) — Verified test results (300 sample, 53 unseen, fault-injection, live TMS)
+- [`docs/evaluator-walkthrough.md`](docs/evaluator-walkthrough.md) — Answers to all 10 evaluator walkthrough questions
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Mermaid diagram, SQLite data model, idempotency & reconciliation design, trade-offs, Week-1 rollout plan
+
+---
+
+## Persistence & Known Limitations
+
+- **Render Free Filesystem:** Uses built-in `node:sqlite` (WAL mode) with full ACID local durability and restart recovery verified locally. On Render's Free tier, local filesystem storage is **ephemeral across instance replacements/redeploys**. Set `DB_PATH=/var/data/ndr_rescue.db` with a Render persistent disk or migrate to managed Postgres for production durability (no paid infra added without approval).
+- **Eval Hooks Default:** `ENABLE_EVAL_HOOKS` defaults to `false` in code; `render.yaml` explicitly sets `ENABLE_EVAL_HOOKS=true` for grading.
+- **Voice Escalation:** Clearly labeled `simulated_demo` mode by default. Optional real Twilio adapter (`server/voiceProvider.ts`) is gated behind `ENABLE_REAL_VOICE=true`, Twilio env credentials, and `ALLOWED_VOICE_TEST_NUMBERS`.
 
 ---
 
