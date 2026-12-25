@@ -120,12 +120,30 @@ function isPromiseRequest(text: string): boolean {
 
 function isConfirmYes(text: string): boolean {
   const t = text.trim();
-  const lower = t.toLowerCase();
-  if (t.length > 45) return false;
-  if (/^(yes|yeah|yep|yup|correct|confirm|confirmed|ok|okay|sure|right|fine|done|please proceed|go ahead|sounds good|yes,?\s*correct|yes please|all good|that'?s right)[.!,\s]*$/i.test(lower)) return true;
-  if (/^(haan|han|ha|haan\s*ji|haan\s*sahi\s*hai|sahi\s*hai|theek\s*hai|thik\s*hai|bilkul|ok\s*hai|kar\s*do|kardo|confirm\s*karo|ji\s*haan)[.!,\s]*$/i.test(lower)) return true;
-  if (/^(हाँ|हां|जी हाँ|हाँ,?\s*सही है|सही है|ठीक है|पुष्टि|कर दीजिए|हाँ जी)[।.!,\s]*$/.test(t)) return true;
-  if (/^(ஆம்|ஆம்,?\s*சரி|சரி|உறுதி|சரிதான்|ஓகே)[.!,\s]*$/.test(t)) return true;
+  const lower = t.toLowerCase().replace(/[,]+/g, ' ').replace(/[.!?]+$/g, '').replace(/\s+/g, ' ').trim();
+  if (t.length > 60) return false;
+  // Reject explicit negations or questions/new slot overrides
+  if (/\b(no|nope|nah|not|nahi|nahin|cancel|wrong|galat|discount|refund|stop|change|morning|afternoon|evening|subah|dopahar|shaam|tomorrow|parso|kal)\b/i.test(lower)) {
+    return false;
+  }
+  if (/(नहीं|गलत|बदल|இல்லை|தவறு|மாற்ற)/.test(t)) return false;
+
+  // English single or natural compound confirmations ("yep confirm", "yes go ahead", "sure please do it", etc.)
+  if (/^(?:yes|yeah|yep|yup|correct|confirm(?:ed)?|ok(?:ay)?|sure|right|fine|done|please\s+proceed|proceed|go\s+ahead|sounds\s+good|all\s+good|that'?s\s+right|works\s+for\s+me|perfect|great|book\s+it|schedule\s+it|do\s+it)(?:\s+(?:please|confirm(?:ed)?|correct|go\s+ahead|proceed|do\s+it|schedule\s+it|book\s+it|send\s+it|thanks|thank\s+you|ji|ok(?:ay)?|sure|fine|right))*$/i.test(lower)) {
+    return true;
+  }
+  // Hinglish single or compound confirmations ("ok kardo", "haan bhej do", "theek hai confirm karo", "sahi hai ji")
+  if (/^(?:haan|han|ha|ji\s*haan|ji|sahi|theek|thik|bilkul|ok(?:ay)?|kar\s*do|kardo|kar\s*dijiye|bhej\s*do|bhejdo|confirm\s*karo|confirm\s*kardo)(?:\s+(?:haan|han|ji|hai|sahi|theek|thik|bilkul|ok(?:ay)?|kar\s*do|kardo|kar\s*dijiye|kar\s*dein|bhej\s*do|bhejdo|confirm|bhai|bhaiya|please|shukriya|dhanyavaad))*$/i.test(lower)) {
+    return true;
+  }
+  // Hindi (Devanagari) confirmations including compound phrases ("हाँ कर दीजिए", "ठीक है भेज दीजिए")
+  if (/^(?:हाँ|हां|जी\s*हाँ|जी|सही|ठीक|बिल्कुल|पुष्टि|ओके)(?:[\s,]*(?:हाँ|हां|जी|है|सही|ठीक|बिल्कुल|कर\s*दीजिए|कर\s*दो|कर\s*दें|भेज\s*दीजिए|भेज\s*दो|पुष्टि\s*करें|पुष्टि|धन्यवाद))*[।.!,\s]*$/u.test(t)) {
+    return true;
+  }
+  // Tamil confirmations including compound phrases ("சரி அனுப்புங்கள்", "ஆம் உறுதி செய்யுங்கள்")
+  if (/^(?:ஆம்|சரி|சரிதான்|உறுதி|ஓகே)(?:[\s,]*(?:சரி|உறுதி|செய்யுங்கள்|அனுப்புங்கள்|பண்ணுங்க|நன்றி))*[.!,\s]*$/u.test(t)) {
+    return true;
+  }
   return false;
 }
 
