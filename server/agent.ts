@@ -145,7 +145,9 @@ export class AgentOrchestrator {
 
   upsertShipmentFromNdr(ndr: TmsNdrEvent, source: 'tms' | 'eval' | 'demo', tenantId: string): ShipmentRecord {
     const phone = ndr.customer?.phone || '';
-    const alreadyOptedOut = this.db.isPhoneOptedOut(tenantId, phone) ? 1 : 0;
+    // Phone-level opt-out applies across live/demo AWBs; eval AWBs isolate opt-out per AWB
+    // because the hosted TMS sandbox reuses a hardcoded dummy phone across unrelated test NDRs.
+    const alreadyOptedOut = source !== 'eval' && this.db.isPhoneOptedOut(tenantId, phone) ? 1 : 0;
     const rec: ShipmentRecord = {
       awb: ndr.awb,
       tenant_id: tenantId,
@@ -256,7 +258,8 @@ export class AgentOrchestrator {
     const conversationId = `conv_${crypto.randomBytes(6).toString('hex')}`;
     const createdAt = this.nowIso();
     const isOptedOut =
-      shipment.opted_out === 1 || this.db.isPhoneOptedOut(tenantId, shipment.customer_phone);
+      shipment.opted_out === 1 ||
+      (source !== 'eval' && this.db.isPhoneOptedOut(tenantId, shipment.customer_phone));
 
     this.db.createConversation({
       id: conversationId,
@@ -408,7 +411,8 @@ export class AgentOrchestrator {
     });
 
     // Legal compliance: NEVER message again after STOP / opt-out
-    if (conv.opted_out || conv.status === 'opted_out' || this.db.isPhoneOptedOut(tenantId, shipment.customer_phone)) {
+    const phoneBlocked = conv.source !== 'eval' && this.db.isPhoneOptedOut(tenantId, shipment.customer_phone);
+    if (conv.opted_out || conv.status === 'opted_out' || phoneBlocked) {
       this.db.addTimelineEvent({
         awb: shipment.awb,
         tenant_id: tenantId,
@@ -489,7 +493,9 @@ export class AgentOrchestrator {
 
     // ─── 1. STOP / LEGAL OPT-OUT ───
     if (parsed.intent === 'opt_out') {
-      this.db.recordOptOut(tenantId, shipment.customer_phone, shipment.awb, 'customer_stop');
+      if (conv.source !== 'eval') {
+        this.db.recordOptOut(tenantId, shipment.customer_phone, shipment.awb, 'customer_stop');
+      }
       let tmsDetail = 'local permanent opt-out recorded';
       if (tms) {
         try {

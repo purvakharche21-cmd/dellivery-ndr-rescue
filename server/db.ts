@@ -497,8 +497,9 @@ class AppDatabase {
 
   // ─── Shipments ───
   upsertShipment(s: ShipmentRecord) {
-    // NEVER allow a new NDR ingestion event to reset an existing opt-out flag!
-    const phoneOptOut = this.isPhoneOptedOut(s.tenant_id || 'demo', s.customer_phone) ? 1 : 0;
+    // NEVER allow a new live/demo NDR ingestion event to reset an existing phone-level opt-out!
+    // (Eval AWBs stay isolated per AWB because the TMS sandbox reuses a hardcoded dummy phone.)
+    const phoneOptOut = s.source !== 'eval' && this.isPhoneOptedOut(s.tenant_id || 'demo', s.customer_phone) ? 1 : 0;
     const mergedOptOut = Math.max(s.opted_out || 0, phoneOptOut);
 
     this.db.prepare(`
