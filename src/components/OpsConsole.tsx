@@ -83,8 +83,8 @@ export const OpsConsole: React.FC<{ onOpenChat?: (convId: string) => void }> = (
       ]);
       setMetrics(m);
       setRows(c.conversations);
-      if (!selectedId && c.conversations.length > 0) {
-        setSelectedId(c.conversations[0].id);
+      if (c.conversations.length > 0) {
+        setSelectedId((prev) => prev || c.conversations[0].id);
       }
     } catch (err: any) {
       showToast(err.message);
@@ -297,7 +297,7 @@ export const OpsConsole: React.FC<{ onOpenChat?: (convId: string) => void }> = (
                     <span>·</span>
                     <span className="truncate">{r.brand}</span>
                   </div>
-                  <p className="mt-1 line-clamp-1 text-xs text-slate-600">{r.last_message || r.courier_remark}</p>
+                  <p className="mt-1 line-clamp-1 pb-0.5 text-xs leading-relaxed text-slate-600">{r.last_message || r.courier_remark}</p>
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
                     <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge.cls}`}>{badge.label}</span>
                     {r.voice_call_triggered === 1 && (

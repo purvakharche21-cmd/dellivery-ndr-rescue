@@ -44,7 +44,7 @@ export function App() {
             <NavBtn active={tab === 'brands'} onClick={() => setTab('brands')} icon={<Settings2 className="h-4 w-4" />} label="Brand Config" />
           </nav>
 
-          <div className="hidden items-center gap-2 xl:flex">
+          <div className="hidden items-center gap-2 2xl:flex">
             <span className="flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 py-1 text-[11px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
               <ShieldCheck className="h-3.5 w-3.5" />
               {health?.evalHooksEnabled ? 'Eval Hooks ON' : 'Eval Hooks OFF'}
