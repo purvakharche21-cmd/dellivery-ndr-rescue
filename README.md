@@ -1,5 +1,8 @@
 # Dellivery NDR Rescue
 
+**Live Demo:** https://dellivery-ndr-rescue-lala.onrender.com  
+**Eval Harness Result:** **300 / 300 (100.0%)** across English, Hinglish, Hindi (देवनागरी), and Tamil (தமிழ்) · **0 safety violations** · **₹1.39 / rescued shipment** (finance cap: ₹10)
+
 An AI-powered **multilingual WhatsApp NDR rescue agent**, **resilient TMS integration client**, and **live Ops Console** built for the **India AI Open — Round 2 (Forward Deployed Engineer Build)**.
 
 Dellivery ships for 2,000 D2C brands with ~18% COD first-attempt failures costing ₹150–₹200 per RTO. This system reaches customers in **English, Hinglish, Hindi (देवनागरी), and Tamil (தமிழ்)**, verifies pincodes and IST delivery windows, confirms before writing back idempotently to the TMS, respects legal `STOP` opt-outs, and gives the Gurugram NDR desk a live takeover console with full timelines and `₹ cost per rescued shipment`.
