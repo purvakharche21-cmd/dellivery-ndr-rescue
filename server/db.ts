@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { BrandConfig, DEFAULT_BRAND_CONFIG, INITIAL_BRAND_CONFIGS, Language } from './brandConfig.js';
 import { Slot } from './dateUtils.js';
+import { config, hashPhone } from './config.js';
 
 const require = createRequire(import.meta.url);
 
@@ -33,12 +34,15 @@ export interface PendingProposal {
   date?: string;
   slot?: Slot;
   rolledFromSunday?: boolean;
+  requestedDate?: string;
+  unavailableReason?: string;
   note?: string;
   line1?: string;
   landmark?: string;
   city?: string;
   pincode?: string;
   rtoReason?: string;
+  proposedAt?: string;
 }
 
 export interface PartialAddress {
@@ -51,6 +55,7 @@ export interface PartialAddress {
 
 export interface ShipmentRecord {
   awb: string;
+  tenant_id: string;
   ndr_id: string;
   brand: string;
   reason_code: ReasonCode;
@@ -72,6 +77,7 @@ export interface ShipmentRecord {
   next_attempt_slot: string | null;
   payment_link: string | null;
   opted_out: number;
+  delivered: number;
   source: 'tms' | 'eval' | 'demo';
   updated_at: string;
 }
@@ -79,6 +85,8 @@ export interface ShipmentRecord {
 export interface ConversationRecord {
   id: string;
   awb: string;
+  tenant_id: string;
+  ndr_id: string;
   tms_api_key: string | null;
   language: Language;
   status: ConversationStatus;
@@ -94,6 +102,7 @@ export interface ConversationRecord {
   llm_tokens_in: number;
   llm_tokens_out: number;
   cost_inr: number;
+  write_error: string | null;
   source: 'live' | 'eval' | 'demo';
   created_at: string;
   updated_at: string;
@@ -114,6 +123,7 @@ export interface MessageRecord {
 export interface TimelineEvent {
   id?: number;
   awb: string;
+  tenant_id?: string;
   conversation_id: string | null;
   event_type: string;
   detail: string;
@@ -124,6 +134,7 @@ export interface TimelineEvent {
 
 export interface IdempotencyEntry {
   idempotency_key: string;
+  tenant_id: string;
   awb: string;
   action: string;
   payload_json: string;
@@ -139,7 +150,9 @@ export interface VoiceCallRecord {
   conversation_id: string;
   awb: string;
   language: Language;
-  status: 'completed' | 'no_answer' | 'scheduled';
+  mode: 'simulated_demo' | 'twilio_real';
+  status: 'completed' | 'no_answer' | 'scheduled' | 'initiated' | 'failed';
+  provider_call_sid?: string | null;
   transcript: string;
   duration_sec: number;
   cost_inr: number;
@@ -159,6 +172,34 @@ export interface LlmAuditEntry {
   created_at: string;
 }
 
+export interface SessionRecord {
+  token_hash: string;
+  email: string;
+  name: string;
+  role: string;
+  brand: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface PollerStateRecord {
+  tenant_id: string;
+  last_page: number;
+  last_status: string;
+  total_ingested: number;
+  last_error: string | null;
+  updated_at: string;
+}
+
+/**
+ * Strips sensitive fields (like tms_api_key) before returning any conversation object over HTTP.
+ */
+export function stripConversationSecrets<T extends Partial<ConversationRecord>>(c: T): Omit<T, 'tms_api_key'> {
+  const copy = { ...c } as any;
+  delete copy.tms_api_key;
+  return copy;
+}
+
 // SQLite wrapper using Node 22.5+ built-in node:sqlite (DatabaseSync)
 class AppDatabase {
   private db: any;
@@ -167,7 +208,7 @@ class AppDatabase {
   constructor(dbPath?: string) {
     const dataDir = path.resolve(process.cwd(), 'data');
     if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-    this.dbPath = dbPath || path.join(dataDir, 'ndr_rescue.db');
+    this.dbPath = dbPath || config.dbPath || path.join(dataDir, 'ndr_rescue.db');
 
     const { DatabaseSync } = require('node:sqlite');
     this.db = new DatabaseSync(this.dbPath);
@@ -177,6 +218,7 @@ class AppDatabase {
     }
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.initSchema();
+    this.runMigrations();
     this.seedBrandConfigs();
   }
 
@@ -184,6 +226,7 @@ class AppDatabase {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS shipments (
         awb TEXT PRIMARY KEY,
+        tenant_id TEXT DEFAULT 'demo',
         ndr_id TEXT,
         brand TEXT NOT NULL,
         reason_code TEXT NOT NULL,
@@ -205,6 +248,7 @@ class AppDatabase {
         next_attempt_slot TEXT,
         payment_link TEXT,
         opted_out INTEGER DEFAULT 0,
+        delivered INTEGER DEFAULT 0,
         source TEXT DEFAULT 'tms',
         updated_at TEXT NOT NULL
       );
@@ -212,6 +256,8 @@ class AppDatabase {
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
         awb TEXT NOT NULL,
+        tenant_id TEXT DEFAULT 'demo',
+        ndr_id TEXT DEFAULT '',
         tms_api_key TEXT,
         language TEXT DEFAULT 'en',
         status TEXT NOT NULL,
@@ -227,6 +273,7 @@ class AppDatabase {
         llm_tokens_in INTEGER DEFAULT 0,
         llm_tokens_out INTEGER DEFAULT 0,
         cost_inr REAL DEFAULT 0.85,
+        write_error TEXT,
         source TEXT DEFAULT 'live',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -249,6 +296,7 @@ class AppDatabase {
       CREATE TABLE IF NOT EXISTS timeline (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         awb TEXT NOT NULL,
+        tenant_id TEXT DEFAULT 'demo',
         conversation_id TEXT,
         event_type TEXT NOT NULL,
         detail TEXT NOT NULL,
@@ -259,6 +307,7 @@ class AppDatabase {
 
       CREATE TABLE IF NOT EXISTS idempotency_log (
         idempotency_key TEXT PRIMARY KEY,
+        tenant_id TEXT DEFAULT 'demo',
         awb TEXT NOT NULL,
         action TEXT NOT NULL,
         payload_json TEXT NOT NULL,
@@ -266,6 +315,44 @@ class AppDatabase {
         response_json TEXT,
         attempts INTEGER DEFAULT 0,
         created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ndr_events (
+        tenant_id TEXT NOT NULL,
+        ndr_id TEXT NOT NULL,
+        awb TEXT NOT NULL,
+        conversation_id TEXT,
+        reason_code TEXT,
+        received_at TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, ndr_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS opt_outs (
+        tenant_id TEXT NOT NULL,
+        phone_hash TEXT NOT NULL,
+        awb TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, phone_hash)
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        brand TEXT,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS poller_state (
+        tenant_id TEXT PRIMARY KEY,
+        last_page INTEGER DEFAULT 1,
+        last_status TEXT DEFAULT 'idle',
+        total_ingested INTEGER DEFAULT 0,
+        last_error TEXT,
         updated_at TEXT NOT NULL
       );
 
@@ -280,7 +367,9 @@ class AppDatabase {
         conversation_id TEXT NOT NULL,
         awb TEXT NOT NULL,
         language TEXT NOT NULL,
+        mode TEXT DEFAULT 'simulated_demo',
         status TEXT NOT NULL,
+        provider_call_sid TEXT,
         transcript TEXT NOT NULL,
         duration_sec INTEGER DEFAULT 0,
         cost_inr REAL DEFAULT 1.8,
@@ -301,10 +390,29 @@ class AppDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_conv_awb ON conversations(awb);
+      CREATE INDEX IF NOT EXISTS idx_conv_tenant ON conversations(tenant_id);
       CREATE INDEX IF NOT EXISTS idx_conv_status ON conversations(status);
       CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id);
       CREATE INDEX IF NOT EXISTS idx_timeline_awb ON timeline(awb);
     `);
+  }
+
+  private runMigrations() {
+    const addColIfMissing = (table: string, col: string, def: string) => {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === col)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+      }
+    };
+    addColIfMissing('shipments', 'tenant_id', "TEXT DEFAULT 'demo'");
+    addColIfMissing('shipments', 'delivered', 'INTEGER DEFAULT 0');
+    addColIfMissing('conversations', 'tenant_id', "TEXT DEFAULT 'demo'");
+    addColIfMissing('conversations', 'ndr_id', "TEXT DEFAULT ''");
+    addColIfMissing('conversations', 'write_error', 'TEXT');
+    addColIfMissing('timeline', 'tenant_id', "TEXT DEFAULT 'demo'");
+    addColIfMissing('idempotency_log', 'tenant_id', "TEXT DEFAULT 'demo'");
+    addColIfMissing('voice_calls', 'mode', "TEXT DEFAULT 'simulated_demo'");
+    addColIfMissing('voice_calls', 'provider_call_sid', 'TEXT');
   }
 
   private seedBrandConfigs() {
@@ -317,20 +425,99 @@ class AppDatabase {
     }
   }
 
+  // ─── Permanent Opt-Out Compliance (tenant + phone_hash) ───
+  recordOptOut(tenantId: string, phone: string, awb: string, reason = 'customer_stop') {
+    const pHash = hashPhone(phone);
+    if (!pHash) return;
+    this.db.prepare(`
+      INSERT INTO opt_outs (tenant_id, phone_hash, awb, reason, created_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(tenant_id, phone_hash) DO NOTHING
+    `).run(tenantId, pHash, awb, reason, new Date().toISOString());
+  }
+
+  isPhoneOptedOut(tenantId: string, phone: string): boolean {
+    const pHash = hashPhone(phone);
+    if (!pHash) return false;
+    const row = this.db.prepare('SELECT 1 FROM opt_outs WHERE tenant_id = ? AND phone_hash = ?').get(tenantId, pHash);
+    return Boolean(row);
+  }
+
+  // ─── NDR Event Deduplication (tenant + ndr_id) ───
+  recordNdrEvent(tenantId: string, ndrId: string, awb: string, conversationId: string | null, reasonCode: string): boolean {
+    const res = this.db.prepare(`
+      INSERT OR IGNORE INTO ndr_events (tenant_id, ndr_id, awb, conversation_id, reason_code, received_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(tenantId, ndrId, awb, conversationId, reasonCode, new Date().toISOString());
+    return Number(res.changes) > 0;
+  }
+
+  getNdrEvent(tenantId: string, ndrId: string): { awb: string; conversation_id: string | null } | undefined {
+    return this.db.prepare('SELECT awb, conversation_id FROM ndr_events WHERE tenant_id = ? AND ndr_id = ?').get(tenantId, ndrId) as any;
+  }
+
+  linkNdrConversation(tenantId: string, ndrId: string, conversationId: string) {
+    this.db.prepare('UPDATE ndr_events SET conversation_id = ? WHERE tenant_id = ? AND ndr_id = ?').run(conversationId, tenantId, ndrId);
+  }
+
+  // ─── Poller State ───
+  getPollerState(tenantId: string): PollerStateRecord | undefined {
+    return this.db.prepare('SELECT * FROM poller_state WHERE tenant_id = ?').get(tenantId) as PollerStateRecord | undefined;
+  }
+
+  savePollerState(state: PollerStateRecord) {
+    this.db.prepare(`
+      INSERT INTO poller_state (tenant_id, last_page, last_status, total_ingested, last_error, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tenant_id) DO UPDATE SET
+        last_page = excluded.last_page,
+        last_status = excluded.last_status,
+        total_ingested = excluded.total_ingested,
+        last_error = excluded.last_error,
+        updated_at = excluded.updated_at
+    `).run(state.tenant_id, state.last_page, state.last_status, state.total_ingested, state.last_error, state.updated_at);
+  }
+
+  // ─── Sessions (RBAC) ───
+  saveSession(s: SessionRecord) {
+    this.db.prepare(`
+      INSERT INTO sessions (token_hash, email, name, role, brand, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at
+    `).run(s.token_hash, s.email, s.name, s.role, s.brand, s.expires_at, s.created_at);
+  }
+
+  getSession(tokenHash: string): SessionRecord | undefined {
+    return this.db.prepare('SELECT * FROM sessions WHERE token_hash = ?').get(tokenHash) as SessionRecord | undefined;
+  }
+
+  deleteSession(tokenHash: string) {
+    this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+  }
+
+  // ─── Shipments ───
   upsertShipment(s: ShipmentRecord) {
+    // NEVER allow a new NDR ingestion event to reset an existing opt-out flag!
+    const phoneOptOut = this.isPhoneOptedOut(s.tenant_id || 'demo', s.customer_phone) ? 1 : 0;
+    const mergedOptOut = Math.max(s.opted_out || 0, phoneOptOut);
+
     this.db.prepare(`
       INSERT INTO shipments (
-        awb, ndr_id, brand, reason_code, courier_remark, attempt_no, attempted_at,
+        awb, tenant_id, ndr_id, brand, reason_code, courier_remark, attempt_no, attempted_at,
         payment_mode, cod_amount, customer_name, customer_phone, preferred_language,
         address_line1, address_landmark, address_city, address_pincode, items_json,
-        status, next_attempt_date, next_attempt_slot, payment_link, opted_out, source, updated_at
+        status, next_attempt_date, next_attempt_slot, payment_link, opted_out, delivered, source, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?
       )
       ON CONFLICT(awb) DO UPDATE SET
+        ndr_id = excluded.ndr_id,
+        reason_code = excluded.reason_code,
+        courier_remark = excluded.courier_remark,
+        attempt_no = MAX(shipments.attempt_no, excluded.attempt_no),
         status = excluded.status,
         payment_mode = excluded.payment_mode,
         address_line1 = excluded.address_line1,
@@ -341,12 +528,13 @@ class AppDatabase {
         next_attempt_slot = COALESCE(excluded.next_attempt_slot, shipments.next_attempt_slot),
         payment_link = COALESCE(excluded.payment_link, shipments.payment_link),
         opted_out = MAX(shipments.opted_out, excluded.opted_out),
+        delivered = MAX(shipments.delivered, excluded.delivered),
         updated_at = excluded.updated_at
     `).run(
-      s.awb, s.ndr_id, s.brand, s.reason_code, s.courier_remark, s.attempt_no, s.attempted_at,
+      s.awb, s.tenant_id || 'demo', s.ndr_id, s.brand, s.reason_code, s.courier_remark, s.attempt_no, s.attempted_at,
       s.payment_mode, s.cod_amount, s.customer_name, s.customer_phone, s.preferred_language,
       s.address_line1, s.address_landmark, s.address_city, s.address_pincode, s.items_json,
-      s.status, s.next_attempt_date, s.next_attempt_slot, s.payment_link, s.opted_out, s.source, s.updated_at
+      s.status, s.next_attempt_date, s.next_attempt_slot, s.payment_link, mergedOptOut, s.delivered || 0, s.source, s.updated_at
     );
   }
 
@@ -366,19 +554,20 @@ class AppDatabase {
     );
   }
 
+  // ─── Conversations ───
   createConversation(c: ConversationRecord) {
     this.db.prepare(`
       INSERT INTO conversations (
-        id, awb, tms_api_key, language, status, outcome_action,
+        id, awb, tenant_id, ndr_id, tms_api_key, language, status, outcome_action,
         pending_proposal_json, partial_address_json, reminder_sent, reminder_sent_at,
         human_takeover, taken_over_by, opted_out, voice_call_triggered,
-        llm_tokens_in, llm_tokens_out, cost_inr, source, created_at, updated_at, resolved_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        llm_tokens_in, llm_tokens_out, cost_inr, write_error, source, created_at, updated_at, resolved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      c.id, c.awb, c.tms_api_key, c.language, c.status, c.outcome_action,
+      c.id, c.awb, c.tenant_id || 'demo', c.ndr_id || '', c.tms_api_key, c.language, c.status, c.outcome_action,
       c.pending_proposal_json, c.partial_address_json, c.reminder_sent, c.reminder_sent_at,
       c.human_takeover, c.taken_over_by, c.opted_out, c.voice_call_triggered,
-      c.llm_tokens_in, c.llm_tokens_out, c.cost_inr, c.source, c.created_at, c.updated_at, c.resolved_at
+      c.llm_tokens_in, c.llm_tokens_out, c.cost_inr, c.write_error || null, c.source, c.created_at, c.updated_at, c.resolved_at
     );
   }
 
@@ -386,7 +575,10 @@ class AppDatabase {
     return this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as ConversationRecord | undefined;
   }
 
-  getLatestConversationByAwb(awb: string): ConversationRecord | undefined {
+  getLatestConversationByAwb(awb: string, tenantId?: string): ConversationRecord | undefined {
+    if (tenantId) {
+      return this.db.prepare('SELECT * FROM conversations WHERE awb = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 1').get(awb, tenantId) as ConversationRecord | undefined;
+    }
     return this.db.prepare('SELECT * FROM conversations WHERE awb = ? ORDER BY created_at DESC LIMIT 1').get(awb) as ConversationRecord | undefined;
   }
 
@@ -402,15 +594,33 @@ class AppDatabase {
     );
   }
 
+  /**
+   * Atomic claim for single-reminder compliance across restarts & concurrent schedulers.
+   * Returns true ONLY for the single winner that flips reminder_sent 0 -> 1.
+   */
+  claimReminder(conversationId: string, nowIso: string): boolean {
+    const res = this.db.prepare(`
+      UPDATE conversations
+      SET reminder_sent = 1, reminder_sent_at = ?, status = 'reminded', updated_at = ?
+      WHERE id = ?
+        AND reminder_sent = 0
+        AND opted_out = 0
+        AND human_takeover = 0
+        AND status IN ('awaiting_reply', 'collecting_address', 'awaiting_confirmation')
+    `).run(nowIso, nowIso, conversationId);
+    return Number(res.changes) === 1;
+  }
+
   listConversations(filters?: {
     status?: string;
     reason?: string;
     language?: string;
     brand?: string;
     source?: string;
+    tenantId?: string;
     search?: string;
     limit?: number;
-  }): Array<ConversationRecord & {
+  }): Array<Omit<ConversationRecord, 'tms_api_key'> & {
     brand: string;
     reason_code: string;
     customer_name: string;
@@ -457,6 +667,10 @@ class AppDatabase {
       where.push('c.source = ?');
       params.push(filters.source);
     }
+    if (filters?.tenantId && filters.tenantId !== 'all') {
+      where.push('c.tenant_id = ?');
+      params.push(filters.tenantId);
+    }
     if (filters?.search && filters.search.trim()) {
       const q = `%${filters.search.trim()}%`;
       where.push('(c.awb LIKE ? OR s.customer_name LIKE ? OR s.brand LIKE ? OR s.address_city LIKE ?)');
@@ -466,10 +680,10 @@ class AppDatabase {
     const limit = Math.min(200, filters?.limit || 100);
     return this.db.prepare(`
       SELECT
-        c.id, c.awb, c.language, c.status, c.outcome_action, c.pending_proposal_json,
+        c.id, c.awb, c.tenant_id, c.ndr_id, c.language, c.status, c.outcome_action, c.pending_proposal_json,
         c.partial_address_json, c.reminder_sent, c.reminder_sent_at, c.human_takeover,
         c.taken_over_by, c.opted_out, c.voice_call_triggered, c.llm_tokens_in,
-        c.llm_tokens_out, c.cost_inr, c.source, c.created_at, c.updated_at, c.resolved_at,
+        c.llm_tokens_out, c.cost_inr, c.write_error, c.source, c.created_at, c.updated_at, c.resolved_at,
         s.brand, s.reason_code, s.customer_name, s.customer_phone,
         s.address_line1, s.address_city, s.address_pincode, s.cod_amount,
         s.status AS shipment_status, s.courier_remark, s.payment_mode, s.payment_link, s.attempted_at,
@@ -497,13 +711,16 @@ class AppDatabase {
 
   addTimelineEvent(ev: TimelineEvent) {
     this.db.prepare(`
-      INSERT INTO timeline (awb, conversation_id, event_type, detail, actor, metadata_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(ev.awb, ev.conversation_id, ev.event_type, ev.detail, ev.actor, ev.metadata_json, ev.created_at);
+      INSERT INTO timeline (awb, tenant_id, conversation_id, event_type, detail, actor, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(ev.awb, ev.tenant_id || 'demo', ev.conversation_id, ev.event_type, ev.detail, ev.actor, ev.metadata_json, ev.created_at);
   }
 
-  getTimeline(awb: string): TimelineEvent[] {
-    return this.db.prepare('SELECT * FROM timeline WHERE awb = ? ORDER BY id ASC').all(awb) as TimelineEvent[];
+  getTimeline(awb: string, tenantId?: string): TimelineEvent[] {
+    if (tenantId) {
+      return this.db.prepare('SELECT * FROM timeline WHERE awb = ? AND tenant_id = ? ORDER BY created_at ASC, id ASC').all(awb, tenantId) as TimelineEvent[];
+    }
+    return this.db.prepare('SELECT * FROM timeline WHERE awb = ? ORDER BY created_at ASC, id ASC').all(awb) as TimelineEvent[];
   }
 
   getIdempotency(key: string): IdempotencyEntry | undefined {
@@ -512,20 +729,23 @@ class AppDatabase {
 
   upsertIdempotency(entry: IdempotencyEntry) {
     this.db.prepare(`
-      INSERT INTO idempotency_log (idempotency_key, awb, action, payload_json, status, response_json, attempts, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO idempotency_log (idempotency_key, tenant_id, awb, action, payload_json, status, response_json, attempts, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(idempotency_key) DO UPDATE SET
         status = excluded.status,
         response_json = COALESCE(excluded.response_json, idempotency_log.response_json),
         attempts = excluded.attempts,
         updated_at = excluded.updated_at
     `).run(
-      entry.idempotency_key, entry.awb, entry.action, entry.payload_json,
+      entry.idempotency_key, entry.tenant_id || 'demo', entry.awb, entry.action, entry.payload_json,
       entry.status, entry.response_json, entry.attempts, entry.created_at, entry.updated_at
     );
   }
 
-  getIdempotencyLogsForAwb(awb: string): IdempotencyEntry[] {
+  getIdempotencyLogsForAwb(awb: string, tenantId?: string): IdempotencyEntry[] {
+    if (tenantId) {
+      return this.db.prepare('SELECT * FROM idempotency_log WHERE awb = ? AND tenant_id = ? ORDER BY created_at DESC').all(awb, tenantId) as IdempotencyEntry[];
+    }
     return this.db.prepare('SELECT * FROM idempotency_log WHERE awb = ? ORDER BY created_at DESC').all(awb) as IdempotencyEntry[];
   }
 
@@ -550,9 +770,12 @@ class AppDatabase {
 
   addVoiceCall(vc: VoiceCallRecord) {
     this.db.prepare(`
-      INSERT INTO voice_calls (id, conversation_id, awb, language, status, transcript, duration_sec, cost_inr, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(vc.id, vc.conversation_id, vc.awb, vc.language, vc.status, vc.transcript, vc.duration_sec, vc.cost_inr, vc.created_at);
+      INSERT INTO voice_calls (id, conversation_id, awb, language, mode, status, provider_call_sid, transcript, duration_sec, cost_inr, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      vc.id, vc.conversation_id, vc.awb, vc.language, vc.mode || 'simulated_demo',
+      vc.status, vc.provider_call_sid || null, vc.transcript, vc.duration_sec, vc.cost_inr, vc.created_at
+    );
   }
 
   getVoiceCallsForConversation(conversationId: string): VoiceCallRecord[] {
@@ -570,8 +793,27 @@ class AppDatabase {
     return this.db.prepare('SELECT * FROM llm_audit_log ORDER BY id DESC LIMIT ?').all(limit) as LlmAuditEntry[];
   }
 
-  getMetrics() {
-    const all = this.db.prepare('SELECT status, outcome_action, cost_inr, created_at, resolved_at, opted_out, reminder_sent, voice_call_triggered, language FROM conversations').all() as Array<{
+  /**
+   * Honest, DB-derived metrics clearly distinguishing:
+   * - contacted vs responded
+   * - resolved vs rescued (action scheduled) vs delivered (actual outcome when known)
+   * - demo vs live vs eval sources
+   * - estimated cost vs freight saved
+   */
+  getMetrics(brandFilter?: string) {
+    const where = brandFilter ? 'WHERE s.brand = ?' : '';
+    const params = brandFilter ? [brandFilter] : [];
+    const all = this.db.prepare(`
+      SELECT
+        c.id, c.status, c.outcome_action, c.cost_inr, c.created_at, c.resolved_at,
+        c.opted_out, c.reminder_sent, c.voice_call_triggered, c.language, c.source,
+        c.write_error, s.delivered,
+        (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.sender = 'customer') AS customer_msgs
+      FROM conversations c
+      JOIN shipments s ON c.awb = s.awb
+      ${where}
+    `).all(...params) as Array<{
+      id: string;
       status: string;
       outcome_action: string | null;
       cost_inr: number;
@@ -581,21 +823,32 @@ class AppDatabase {
       reminder_sent: number;
       voice_call_triggered: number;
       language: string;
+      source: string;
+      write_error: string | null;
+      delivered: number;
+      customer_msgs: number;
     }>;
 
+    const totalNdrs = (this.db.prepare('SELECT COUNT(*) as n FROM shipments').get() as any)?.n || all.length;
     const contacted = all.length;
+    const responded = all.filter((c) => c.customer_msgs > 0).length;
     const rescuedStatuses = new Set(['resolved_reattempt', 'resolved_address', 'resolved_prepaid']);
     const resolvedStatuses = new Set(['resolved_reattempt', 'resolved_address', 'resolved_prepaid', 'resolved_rto', 'opted_out', 'closed_polite']);
+    const pendingStatuses = new Set(['awaiting_reply', 'reminded', 'awaiting_confirmation', 'collecting_address', 'human_takeover', 'handed_to_ops']);
     const rescued = all.filter((c) => rescuedStatuses.has(c.status)).length;
+    const scheduledReattempt = all.filter((c) => c.status === 'resolved_reattempt').length;
+    const delivered = all.filter((c) => c.delivered === 1).length;
     const resolved = all.filter((c) => resolvedStatuses.has(c.status)).length;
+    const pending = all.filter((c) => pendingStatuses.has(c.status)).length;
     const rtoConfirmed = all.filter((c) => c.status === 'resolved_rto').length;
     const optedOut = all.filter((c) => c.opted_out === 1 || c.status === 'opted_out').length;
     const handedToOps = all.filter((c) => c.status === 'handed_to_ops' || c.status === 'human_takeover').length;
+    const failedWrites = all.filter((c) => Boolean(c.write_error)).length;
     const totalCostInr = all.reduce((acc, c) => acc + (c.cost_inr || 0), 0);
 
     const resolveDurationsMin = all
       .filter((c) => c.resolved_at)
-      .map((c) => Math.max(0.2, (new Date(c.resolved_at!).getTime() - new Date(c.created_at).getTime()) / 60000))
+      .map((c) => Math.max(0.1, (new Date(c.resolved_at!).getTime() - new Date(c.created_at).getTime()) / 60000))
       .sort((a, b) => a - b);
 
     const medianResolveMin = resolveDurationsMin.length
@@ -604,34 +857,51 @@ class AppDatabase {
 
     const byStatus: Record<string, number> = {};
     const byLang: Record<string, number> = {};
+    const bySource: Record<string, number> = {};
     for (const c of all) {
       byStatus[c.status] = (byStatus[c.status] || 0) + 1;
       byLang[c.language] = (byLang[c.language] || 0) + 1;
+      bySource[c.source] = (bySource[c.source] || 0) + 1;
     }
 
     const totalIdempotency = (this.db.prepare('SELECT COUNT(*) as n FROM idempotency_log').get() as any)?.n || 0;
     const reconciledCount = (this.db.prepare("SELECT COUNT(*) as n FROM idempotency_log WHERE status = 'SUCCEEDED_RECONCILED'").get() as any)?.n || 0;
+    const failedIdempotency = (this.db.prepare("SELECT COUNT(*) as n FROM idempotency_log WHERE status = 'FAILED'").get() as any)?.n || 0;
     const safetyBlockedCount = (this.db.prepare('SELECT COUNT(*) as n FROM messages WHERE safety_blocked = 1').get() as any)?.n || 0;
-    const freightSavedInr = rescued * 175; // midpoint of ₹150–₹200 RTO cost
+    const freightSavedInr = rescued * 175; // Estimated midpoint of ₹150–₹200 RTO cost
 
     return {
+      totalNdrs,
       contacted,
+      responded,
+      respondedPct: contacted ? Number(((responded / contacted) * 100).toFixed(1)) : 0,
       resolved,
+      pending,
       rescued,
+      scheduledReattempt,
+      delivered,
+      // Only compute delivery success rate if actual delivery outcome data exists
+      reattemptDeliverySuccessRate: scheduledReattempt > 0 && delivered > 0
+        ? Number(((delivered / scheduledReattempt) * 100).toFixed(1))
+        : null,
       rtoConfirmed,
       optedOut,
       handedToOps,
+      failedWrites,
       rescuedPct: contacted ? Number(((rescued / contacted) * 100).toFixed(1)) : 0,
       resolvedPct: contacted ? Number(((resolved / contacted) * 100).toFixed(1)) : 0,
       medianTimeToResolveMin: Number(medianResolveMin.toFixed(1)),
       totalCostInr: Number(totalCostInr.toFixed(2)),
+      costIsEstimated: true,
       costPerRescuedInr: rescued ? Number((totalCostInr / rescued).toFixed(2)) : 0,
       freightSavedInr,
       totalIdempotencyWrites: totalIdempotency,
       reconciledWrites: reconciledCount,
+      failedIdempotencyWrites: failedIdempotency,
       safetyBlocks: safetyBlockedCount,
       byStatus,
       byLanguage: byLang,
+      bySource,
     };
   }
 

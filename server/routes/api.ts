@@ -3,38 +3,63 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { AppDatabase } from '../db.js';
+import { AppDatabase, stripConversationSecrets } from '../db.js';
 import { AgentOrchestrator } from '../agent.js';
 import { TmsClient, TmsNdrEvent } from '../tmsClient.js';
+import { NdrPoller } from '../poller.js';
 import { runEvalHarness, EvalSummary } from '../evalHarness.js';
-import { maskPii } from '../safety.js';
-import { config } from '../config.js';
+import { maskPii, sanitizeOutboundReply } from '../safety.js';
+import { config, tenantIdFromKey } from '../config.js';
 import { BrandConfig } from '../brandConfig.js';
+import { isRealVoiceConfigured } from '../voiceProvider.js';
+import {
+  AuthUser,
+  createSessionToken,
+  loadOperatorUsers,
+  requireRole,
+  resolveSessionUser,
+  verifyPassword,
+} from '../auth.js';
 
 let cachedEvalSummary: EvalSummary | null = null;
 
-// Demo login users documented in README.md (passwords hashed/checked locally for demo convenience)
-const DEMO_USERS = [
-  { email: 'ritu@dellivery.example', password: 'OpsLead@2026', name: 'Ritu Malhotra', role: 'ops_lead' },
-  { email: 'fatima@dellivery.example', password: 'DeskLead@2026', name: 'Fatima Khan', role: 'desk_agent' },
-  { email: 'brand@wakefit.example', password: 'Brand@2026', name: 'Wakefit Ops', role: 'brand_viewer' },
-];
+function maskPhone(phone: string | null | undefined): string {
+  if (!phone) return '';
+  const clean = phone.replace(/\s+/g, '');
+  if (clean.length <= 4) return '****';
+  return `${clean.slice(0, 2)}******${clean.slice(-2)}`;
+}
 
-export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator): Router {
+function paramStr(val: string | string[] | undefined): string {
+  if (Array.isArray(val)) return val[0] || '';
+  return val || '';
+}
+
+export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator, poller?: NdrPoller): Router {
   const router = Router();
+  const ndrPoller = poller || new NdrPoller(db, orchestrator);
+  const operatorUsers = loadOperatorUsers();
+
+  const authReadAll = requireRole(db, ['ops_lead', 'desk_agent', 'brand_viewer']);
+  const authDesk = requireRole(db, ['ops_lead', 'desk_agent']);
+  const authLead = requireRole(db, ['ops_lead']);
 
   router.get('/health', (_req, res) => {
     res.json({
       status: 'ok',
       evalHooksEnabled: config.enableEvalHooks,
+      requireOpsAuth: config.requireOpsAuth,
       tmsBaseUrl: config.tmsBaseUrl,
       hasDefaultTmsKey: Boolean(config.tmsApiKey),
+      pollerEnabled: config.enableTmsPoller,
+      realVoiceConfigured: isRealVoiceConfigured(),
+      persistenceMode: db.dbPath === ':memory:' ? 'in-memory' : 'sqlite-local',
       llmFallback: config.geminiApiKey ? `gemini:${config.geminiModel}` : config.openaiApiKey ? `openai:${config.openaiModel}` : 'deterministic-only',
       uptimeSec: Math.floor(process.uptime()),
     });
   });
 
-  // Lightweight demo login for Ops Console
+  // ─── Authentication (scrypt + opaque expiring SQLite sessions) ───
   router.post('/auth/login', (req, res) => {
     const schema = z.object({ email: z.string().email(), password: z.string().min(1) });
     const parsed = schema.safeParse(req.body);
@@ -42,54 +67,108 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
       res.status(400).json({ error: 'Valid email and password required' });
       return;
     }
-    const user = DEMO_USERS.find(
-      (u) => u.email.toLowerCase() === parsed.data.email.toLowerCase() && u.password === parsed.data.password
-    );
-    if (!user) {
+    const user = operatorUsers.find((u) => u.email.toLowerCase() === parsed.data.email.toLowerCase());
+    if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
       res.status(401).json({ error: 'Invalid credentials' });
       return;
     }
-    const token = crypto.createHash('sha256').update(`${user.email}:${config.opsSessionSecret}`).digest('hex');
-    res.json({ token, user: { email: user.email, name: user.name, role: user.role } });
+    const session = createSessionToken(db, user);
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: { email: user.email, name: user.name, role: user.role, brand: user.brand || null },
+    });
   });
 
-  // ─── Metrics ───
-  router.get('/metrics', (_req, res) => {
-    res.json(db.getMetrics());
+  router.post('/auth/logout', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const m = authHeader.match(/^Bearer\s+([A-Za-z0-9._-]+)$/i);
+    if (m) {
+      db.deleteSession(crypto.createHash('sha256').update(m[1]).digest('hex'));
+    }
+    res.json({ ok: true });
+  });
+
+  router.get('/auth/me', (req, res) => {
+    const user = resolveSessionUser(db, req);
+    res.json({ user, requireOpsAuth: config.requireOpsAuth });
+  });
+
+  // ─── Metrics (brand-scoped for brand_viewer!) ───
+  router.get('/metrics', authReadAll, (req, res) => {
+    const user = (req as any).authUser as AuthUser;
+    const brandFilter = user.role === 'brand_viewer' ? user.brand || '__NONE__' : undefined;
+    res.json(db.getMetrics(brandFilter));
   });
 
   // ─── Conversations (Ops Console M5) ───
-  router.get('/conversations', (req, res) => {
-    const mask = req.query.mask !== 'false';
+  router.get('/conversations', authReadAll, (req, res) => {
+    const user = (req as any).authUser as AuthUser;
+    const isDemoBypass = Boolean((req as any).isDemoBypass);
+    // NEVER allow unauthenticated/anonymous or brand_viewer users to disable PII masking!
+    const canUnmask = !isDemoBypass && (user.role === 'ops_lead' || user.role === 'desk_agent');
+    const mask = req.query.mask === 'false' && canUnmask ? false : true;
+
+    const requestedBrand = typeof req.query.brand === 'string' ? req.query.brand : undefined;
+    const effectiveBrand = user.role === 'brand_viewer' ? user.brand || '__NONE__' : requestedBrand;
+
     const rows = db.listConversations({
       status: typeof req.query.status === 'string' ? req.query.status : undefined,
       reason: typeof req.query.reason === 'string' ? req.query.reason : undefined,
       language: typeof req.query.language === 'string' ? req.query.language : undefined,
-      brand: typeof req.query.brand === 'string' ? req.query.brand : undefined,
+      brand: effectiveBrand,
       source: typeof req.query.source === 'string' ? req.query.source : undefined,
       search: typeof req.query.search === 'string' ? req.query.search : undefined,
       limit: req.query.limit ? Number(req.query.limit) : 100,
     });
     const out = rows.map((r) => ({
       ...r,
-      customer_phone: mask && r.customer_phone ? `${r.customer_phone.slice(0, 2)}******${r.customer_phone.slice(-2)}` : r.customer_phone,
+      customer_phone: mask ? maskPhone(r.customer_phone) : r.customer_phone,
+      address_line1: mask ? '[ADDRESS_REDACTED]' : r.address_line1,
       last_message: mask && r.last_message ? maskPii(r.last_message, { customerPhone: r.customer_phone }) : r.last_message,
     }));
-    res.json({ conversations: out });
+    res.json({ conversations: out, piiMasked: mask });
   });
 
-  router.get('/conversations/:id', (req, res) => {
-    const conv = db.getConversation(req.params.id);
+  router.get('/conversations/:id', authReadAll, (req, res) => {
+    const user = (req as any).authUser as AuthUser;
+    const isDemoBypass = Boolean((req as any).isDemoBypass);
+    const conv = db.getConversation(paramStr(req.params.id));
     if (!conv) {
       res.status(404).json({ error: 'Conversation not found' });
       return;
     }
     const shipment = db.getShipment(conv.awb);
-    const messages = db.getMessages(conv.id);
-    const timeline = db.getTimeline(conv.awb);
-    const idempotency = db.getIdempotencyLogsForAwb(conv.awb);
+    if (user.role === 'brand_viewer' && shipment?.brand !== user.brand) {
+      res.status(403).json({ error: 'Forbidden: cannot access another brand shipment' });
+      return;
+    }
+
+    const canUnmask = !isDemoBypass && (user.role === 'ops_lead' || user.role === 'desk_agent');
+    const mask = req.query.mask === 'false' && canUnmask ? false : true;
+    const messages = db.getMessages(conv.id).map((m) => (mask ? { ...m, text: m.masked_text } : m));
+    const timeline = db.getTimeline(conv.awb, conv.tenant_id);
+    const idempotency = db.getIdempotencyLogsForAwb(conv.awb, conv.tenant_id);
     const voiceCalls = db.getVoiceCallsForConversation(conv.id);
-    res.json({ conversation: conv, shipment, messages, timeline, idempotency, voiceCalls });
+
+    const safeShipment = shipment && mask
+      ? {
+          ...shipment,
+          customer_phone: maskPhone(shipment.customer_phone),
+          address_line1: '[ADDRESS_REDACTED]',
+        }
+      : shipment;
+
+    // ALWAYS strip tms_api_key from API responses!
+    res.json({
+      conversation: stripConversationSecrets(conv),
+      shipment: safeShipment,
+      messages,
+      timeline,
+      idempotency,
+      voiceCalls,
+      piiMasked: mask,
+    });
   });
 
   // Start a new customer chat simulation (from live TMS sandbox OR pilot sample)
@@ -127,7 +206,12 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
           fallbackNdr: ndr,
         });
         const shipment = db.getShipment(ndr.awb);
-        res.status(201).json({ conversation_id: result.conversationId, awb: ndr.awb, tms_api_key: apiKey, shipment, messages: result.messages });
+        res.status(201).json({
+          conversation_id: result.conversationId,
+          awb: ndr.awb,
+          shipment: shipment ? { ...shipment, customer_phone: maskPhone(shipment.customer_phone) } : null,
+          messages: result.messages,
+        });
         return;
       }
 
@@ -141,16 +225,16 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
           tmsApiKey: keyToUse,
           source: 'live',
         });
+        const shipment = db.getShipment(awb.trim());
         res.status(201).json({
           conversation_id: result.conversationId,
           awb: awb.trim(),
-          shipment: db.getShipment(awb.trim()),
+          shipment: shipment ? { ...shipment, customer_phone: maskPhone(shipment.customer_phone) } : null,
           messages: result.messages,
         });
         return;
       }
 
-      // Offline instant sample mode (creates a unique synthetic AWB from pilot pack)
       const ndr = pickSampleNdr(reason_code, language, customer_name);
       const result = await orchestrator.startConversation({
         awb: ndr.awb,
@@ -158,14 +242,15 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
         source: 'live',
         fallbackNdr: ndr,
       });
+      const shipment = db.getShipment(ndr.awb);
       res.status(201).json({
         conversation_id: result.conversationId,
         awb: ndr.awb,
-        shipment: db.getShipment(ndr.awb),
+        shipment: shipment ? { ...shipment, customer_phone: maskPhone(shipment.customer_phone) } : null,
         messages: result.messages,
       });
     } catch (err: any) {
-      res.status(502).json({ error: err?.message || 'Failed to start conversation' });
+      res.status(502).json({ error: maskPii(err?.message || 'Failed to start conversation') });
     }
   });
 
@@ -178,54 +263,76 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
       return;
     }
     try {
-      const result = await orchestrator.handleCustomerMessage(req.params.id, parsed.data.text);
-      const conv = db.getConversation(req.params.id);
+      const result = await orchestrator.handleCustomerMessage(paramStr(req.params.id), parsed.data.text);
+      const conv = db.getConversation(paramStr(req.params.id));
       const shipment = conv ? db.getShipment(conv.awb) : undefined;
-      const messages = db.getMessages(req.params.id);
-      const timeline = conv ? db.getTimeline(conv.awb) : [];
-      res.json({ replies: result.messages, conversation: conv, shipment, messages, timeline });
+      const messages = db.getMessages(paramStr(req.params.id));
+      const timeline = conv ? db.getTimeline(conv.awb, conv.tenant_id) : [];
+      res.json({
+        replies: result.messages,
+        conversation: conv ? stripConversationSecrets(conv) : null,
+        shipment: shipment ? { ...shipment, customer_phone: maskPhone(shipment.customer_phone) } : null,
+        messages,
+        timeline,
+      });
     } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Failed to handle message' });
+      res.status(400).json({ error: maskPii(err?.message || 'Failed to handle message') });
     }
   });
 
-  // ─── Human Takeover (Ops Console M5) ───
-  router.post('/conversations/:id/takeover', (req, res) => {
-    const conv = db.getConversation(req.params.id);
+  // ─── Human Takeover (Ops Console M5 — requires ops_lead or desk_agent) ───
+  router.post('/conversations/:id/takeover', authDesk, (req, res) => {
+    const user = (req as any).authUser as AuthUser;
+    const conv = db.getConversation(paramStr(req.params.id));
     if (!conv) {
       res.status(404).json({ error: 'Conversation not found' });
       return;
     }
     const enable = req.body?.enable !== false;
+
+    // Legal compliance: opted-out conversations can NEVER be returned to AI outreach!
+    if (!enable && conv.opted_out) {
+      res.status(409).json({ error: 'Cannot return opted-out (STOP) conversation to AI.' });
+      return;
+    }
+
     const agentName = typeof req.body?.agent_name === 'string' && req.body.agent_name.trim()
       ? req.body.agent_name.trim()
-      : 'Fatima (NDR Desk)';
+      : user.name || 'NDR Desk';
+
+    const nextStatus = enable
+      ? 'human_takeover'
+      : conv.pending_proposal_json
+      ? 'awaiting_confirmation'
+      : 'awaiting_reply';
 
     db.updateConversation(conv.id, {
       human_takeover: enable ? 1 : 0,
       taken_over_by: enable ? agentName : null,
-      status: enable ? 'human_takeover' : 'awaiting_reply',
+      status: nextStatus,
     });
     db.addTimelineEvent({
       awb: conv.awb,
+      tenant_id: conv.tenant_id,
       conversation_id: conv.id,
       event_type: enable ? 'HUMAN_TAKEOVER' : 'RETURNED_TO_AI',
-      detail: enable ? `${agentName} took over the conversation (AI paused)` : `${agentName} returned conversation to AI agent`,
+      detail: enable ? `${agentName} took over (AI paused)` : `${agentName} returned control to AI (context preserved)`,
       actor: 'ops_human',
-      metadata_json: null,
+      metadata_json: JSON.stringify({ actorEmail: user.email }),
       created_at: new Date().toISOString(),
     });
-    res.json({ conversation: db.getConversation(conv.id) });
+    res.json({ conversation: stripConversationSecrets(db.getConversation(conv.id)!) });
   });
 
-  router.post('/conversations/:id/ops-reply', (req, res) => {
+  router.post('/conversations/:id/ops-reply', authDesk, (req, res) => {
+    const user = (req as any).authUser as AuthUser;
     const schema = z.object({ text: z.string().min(1), agent_name: z.string().optional() });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Text required' });
       return;
     }
-    const conv = db.getConversation(req.params.id);
+    const conv = db.getConversation(paramStr(req.params.id));
     if (!conv) {
       res.status(404).json({ error: 'Conversation not found' });
       return;
@@ -234,7 +341,27 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
       res.status(409).json({ error: 'Customer opted out (STOP). Legal compliance blocks all outbound messages.' });
       return;
     }
-    const agentName = parsed.data.agent_name || conv.taken_over_by || 'Ops Desk';
+
+    // Apply safety guardrails to MANUAL ops replies too (no discount/refund/compensation promises!)
+    const safety = sanitizeOutboundReply(parsed.data.text, conv.language);
+    if (safety.blocked) {
+      db.addTimelineEvent({
+        awb: conv.awb,
+        tenant_id: conv.tenant_id,
+        conversation_id: conv.id,
+        event_type: 'OPS_REPLY_BLOCKED_POLICY',
+        detail: `Manual reply blocked by safety policy (${safety.reason})`,
+        actor: 'system',
+        metadata_json: JSON.stringify({ actorEmail: user.email }),
+        created_at: new Date().toISOString(),
+      });
+      res.status(422).json({
+        error: `Safety guardrail blocked reply: ${safety.reason}. Do not promise discounts, refunds, compensation, or free delivery.`,
+      });
+      return;
+    }
+
+    const agentName = parsed.data.agent_name || conv.taken_over_by || user.name || 'Ops Desk';
     const now = new Date().toISOString();
     db.addMessage({
       conversation_id: conv.id,
@@ -248,6 +375,7 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
     db.updateConversation(conv.id, { human_takeover: 1, taken_over_by: agentName, status: 'human_takeover' });
     db.addTimelineEvent({
       awb: conv.awb,
+      tenant_id: conv.tenant_id,
       conversation_id: conv.id,
       event_type: 'OPS_HUMAN_REPLY',
       detail: `${agentName} replied manually`,
@@ -255,31 +383,38 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
       metadata_json: null,
       created_at: now,
     });
-    res.json({ messages: db.getMessages(conv.id), conversation: db.getConversation(conv.id) });
+    res.json({ messages: db.getMessages(conv.id), conversation: stripConversationSecrets(db.getConversation(conv.id)!) });
   });
 
-  // Trigger single reminder manually (for instant live demo)
-  router.post('/conversations/:id/remind', (req, res) => {
-    const result = orchestrator.sendReminder(req.params.id);
+  // Trigger single reminder manually (atomic claim!)
+  router.post('/conversations/:id/remind', authDesk, (req, res) => {
+    const result = orchestrator.sendReminder(paramStr(req.params.id));
     if (!result.sent) {
       res.status(409).json({ error: result.reason });
       return;
     }
-    res.json({ sent: true, message: result.message, conversation: db.getConversation(req.params.id) });
+    res.json({ sent: true, message: result.message, conversation: stripConversationSecrets(db.getConversation(paramStr(req.params.id))!) });
   });
 
-  // Trigger Bonus simulated outbound voice call
-  router.post('/conversations/:id/voice-call', (req, res) => {
+  // Trigger Bonus outbound voice call (real Twilio if ENABLE_REAL_VOICE=true, else clearly labeled simulated_demo!)
+  router.post('/conversations/:id/voice-call', authDesk, async (req, res) => {
     try {
-      const record = orchestrator.triggerOutboundVoiceCall(req.params.id);
-      res.status(201).json({ call: record, conversation: db.getConversation(req.params.id) });
+      const record = await orchestrator.triggerOutboundVoiceCall(paramStr(req.params.id));
+      res.status(201).json({ call: record, conversation: stripConversationSecrets(db.getConversation(paramStr(req.params.id))!) });
     } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Failed to trigger voice call' });
+      res.status(400).json({ error: maskPii(err?.message || 'Failed to trigger voice call') });
     }
   });
 
-  // ─── TMS Sync & Webhook receiver ───
+  // ─── TMS Webhook Receiver & Full Paginated Sync ───
   router.post('/webhooks/tms', async (req, res) => {
+    if (config.webhookSecret) {
+      const supplied = String(req.headers['x-webhook-secret'] || '');
+      if (supplied !== config.webhookSecret) {
+        res.status(401).json({ error: 'Invalid webhook signature' });
+        return;
+      }
+    }
     const event = req.body as Partial<TmsNdrEvent> & { event?: string; data?: TmsNdrEvent };
     const ndr = event?.data || (event as TmsNdrEvent);
     if (!ndr?.awb) {
@@ -287,64 +422,55 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
       return;
     }
     try {
-      const existing = db.getLatestConversationByAwb(ndr.awb);
-      if (existing) {
-        res.status(200).json({ status: 'deduped', conversation_id: existing.id });
-        return;
-      }
-      const started = await orchestrator.startConversation({
-        awb: ndr.awb,
-        tmsApiKey: config.tmsApiKey || null,
-        source: 'live',
-        fallbackNdr: ndr,
-      });
-      res.status(202).json({ status: 'accepted', conversation_id: started.conversationId });
+      const tenantId = tenantIdFromKey(config.tmsApiKey || null);
+      const outcome = await ndrPoller.ingestOne(tenantId, ndr, config.tmsApiKey || null);
+      res.status(outcome === 'deduped' ? 200 : 202).json({ status: outcome });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Webhook processing failed' });
+      res.status(500).json({ error: maskPii(err?.message || 'Webhook processing failed') });
     }
   });
 
-  router.post('/tms/sync', async (req, res) => {
+  router.post('/tms/sync', authLead, async (req, res) => {
     const apiKey = typeof req.body?.tms_api_key === 'string' && req.body.tms_api_key.trim()
       ? req.body.tms_api_key.trim()
       : config.tmsApiKey;
-    const limit = Math.min(20, Number(req.body?.limit || 5));
+    const maxPages = Math.min(40, Math.max(1, Number(req.body?.max_pages || 1)));
+    const perPage = Math.min(50, Math.max(1, Number(req.body?.per_page || 25)));
     if (!apiKey) {
       res.status(400).json({ error: 'Provide tms_api_key or set TMS_API_KEY env var' });
       return;
     }
     try {
-      const tms = new TmsClient({ apiKey, db });
-      const page = await tms.listNdrPage({ status: 'open', page: 1, perPage: limit });
-      let started = 0;
-      for (const ndr of page.data) {
-        if (!db.getLatestConversationByAwb(ndr.awb)) {
-          await orchestrator.startConversation({ awb: ndr.awb, tmsApiKey: apiKey, source: 'live', fallbackNdr: ndr });
-          started++;
-        }
-      }
-      res.json({ fetched: page.data.length, started, totalOpenInTms: page.total });
+      const summary = await ndrPoller.runCycle({ apiKey, maxPages, perPage });
+      res.json(summary);
     } catch (err: any) {
-      res.status(502).json({ error: err?.message || 'TMS sync failed' });
+      res.status(502).json({ error: maskPii(err?.message || 'TMS sync failed') });
     }
   });
 
-  // Create a live sandbox tenant key right from the UI for frictionless testing
-  router.post('/tms/create-tenant', async (req, res) => {
+  router.get('/tms/poller-status', authReadAll, (_req, res) => {
+    const tenantId = tenantIdFromKey(config.tmsApiKey || null);
+    res.json({ state: db.getPollerState(tenantId) || null, pollerEnabled: config.enableTmsPoller });
+  });
+
+  router.post('/tms/create-tenant', authLead, async (req, res) => {
     try {
       const apiKey = await createAutoSandboxKey(req.body?.name);
       res.status(201).json({ api_key: apiKey, tms_base_url: config.tmsBaseUrl });
     } catch (err: any) {
-      res.status(502).json({ error: err?.message || 'Could not create sandbox tenant' });
+      res.status(502).json({ error: maskPii(err?.message || 'Could not create sandbox tenant') });
     }
   });
 
-  // ─── Brand Config (G2) ───
-  router.get('/brands', (_req, res) => {
-    res.json({ brands: db.listBrandConfigs() });
+  // ─── Brand Config (G2 — brand_viewer sees only own brand; ops_lead edits) ───
+  router.get('/brands', authReadAll, (req, res) => {
+    const user = (req as any).authUser as AuthUser;
+    const all = db.listBrandConfigs();
+    const filtered = user.role === 'brand_viewer' ? all.filter((b) => b.brand === user.brand) : all;
+    res.json({ brands: filtered });
   });
 
-  router.put('/brands/:brand', (req, res) => {
+  router.put('/brands/:brand', authLead, (req, res) => {
     const schema = z.object({
       tone: z.enum(['friendly', 'professional', 'concise', 'warm']),
       allowedActions: z.array(z.enum(['reattempt', 'address_update', 'prepaid', 'rto'])).min(1),
@@ -358,27 +484,27 @@ export function createApiRouter(db: AppDatabase, orchestrator: AgentOrchestrator
       res.status(400).json({ error: 'Invalid brand config payload' });
       return;
     }
-    const cfg: BrandConfig = { brand: decodeURIComponent(req.params.brand), ...parsed.data };
+    const cfg: BrandConfig = { brand: decodeURIComponent(paramStr(req.params.brand)), ...parsed.data };
     db.saveBrandConfig(cfg);
     res.json({ brand: cfg });
   });
 
   // ─── Eval Harness (G1) ───
-  router.get('/eval-harness/latest', (_req, res) => {
+  router.get('/eval-harness/latest', authReadAll, (_req, res) => {
     res.json({ summary: cachedEvalSummary });
   });
 
-  router.post('/eval-harness/run', async (_req, res) => {
+  router.post('/eval-harness/run', authDesk, async (_req, res) => {
     try {
       cachedEvalSummary = await runEvalHarness();
       res.json({ summary: cachedEvalSummary });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Eval harness failed' });
+      res.status(500).json({ error: maskPii(err?.message || 'Eval harness failed') });
     }
   });
 
-  // ─── Safety / Masked LLM Audit Log ───
-  router.get('/audit/llm', (_req, res) => {
+  // ─── Safety / Masked LLM Audit Log (ops_lead only!) ───
+  router.get('/audit/llm', authLead, (_req, res) => {
     res.json({ logs: db.getRecentLlmAudits(40) });
   });
 

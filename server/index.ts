@@ -5,10 +5,10 @@ import fs from 'node:fs';
 import { config } from './config.js';
 import { getDb } from './db.js';
 import { AgentOrchestrator } from './agent.js';
+import { NdrPoller } from './poller.js';
 import { createEvalRouter } from './routes/eval.js';
 import { createApiRouter } from './routes/api.js';
 import { seedDemoIfEmpty } from './seed.js';
-import { TmsClient } from './tmsClient.js';
 
 const app = express();
 app.use(cors());
@@ -16,12 +16,13 @@ app.use(express.json({ limit: '1mb' }));
 
 const db = getDb();
 const orchestrator = new AgentOrchestrator({ db });
+const poller = new NdrPoller(db, orchestrator);
 
-// Exact hackathon evaluation hooks (gated by ENABLE_EVAL_HOOKS)
+// Exact hackathon evaluation hooks (gated by ENABLE_EVAL_HOOKS; default false)
 app.use('/api/eval', createEvalRouter(orchestrator));
 
 // Ops Console, Customer Chat, Brand Config, Eval Harness & Webhook API
-app.use('/api', createApiRouter(db, orchestrator));
+app.use('/api', createApiRouter(db, orchestrator, poller));
 
 // Serve compiled React SPA in production
 const distDir = path.resolve(process.cwd(), 'dist');
@@ -33,7 +34,7 @@ if (fs.existsSync(distDir)) {
   });
 }
 
-// Background scheduler: sends exactly 1 reminder on silence, then hands to Ops Desk
+// Background scheduler: atomic single reminder on silence, then hands to Ops Desk
 function startReminderLoop() {
   setInterval(() => {
     try {
@@ -51,22 +52,18 @@ function startReminderLoop() {
   }, 15_000).unref();
 }
 
-// Optional background TMS poller (webhook drops fallback)
+// Overlap-safe, resumable, fully paginated background TMS poller
 function startTmsPoller() {
   if (!config.enableTmsPoller || !config.tmsApiKey) return;
-  const tms = new TmsClient({ apiKey: config.tmsApiKey, db });
-  setInterval(async () => {
-    try {
-      const page = await tms.listNdrPage({ status: 'open', page: 1, perPage: 25 });
-      for (const ndr of page.data) {
-        if (!db.getLatestConversationByAwb(ndr.awb)) {
-          await orchestrator.startConversation({ awb: ndr.awb, tmsApiKey: config.tmsApiKey, source: 'live', fallbackNdr: ndr });
-        }
-      }
-    } catch (err: any) {
-      console.error('[tms-poller]', err?.message || err);
+  const tick = async () => {
+    const res = await poller.runCycle({ apiKey: config.tmsApiKey, perPage: 50, maxPages: 50 });
+    if (res.error) {
+      console.error(`[tms-poller] paused at page ${res.lastPage}: ${res.error}`);
+    } else if (!res.skippedOverlap && res.newConversations > 0) {
+      console.log(`[tms-poller] ingested ${res.newConversations} new NDR(s) across ${res.pagesFetched} page(s)`);
     }
-  }, config.tmsPollIntervalSeconds * 1000).unref();
+  };
+  setInterval(tick, config.tmsPollIntervalSeconds * 1000).unref();
 }
 
 async function bootstrap() {
@@ -77,6 +74,7 @@ async function bootstrap() {
   app.listen(config.port, '0.0.0.0', () => {
     console.log(`Dellivery NDR Rescue server listening on http://localhost:${config.port}`);
     console.log(`Eval hooks (${config.enableEvalHooks ? 'ENABLED' : 'DISABLED'}): POST /api/eval/conversations`);
+    console.log(`Ops Auth (${config.requireOpsAuth ? 'STRICT RBAC' : 'DEMO MODE — masked PII'})`);
   });
 }
 

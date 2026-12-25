@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { AgentOrchestrator } from '../agent.js';
 import { config } from '../config.js';
+import { maskPii } from '../safety.js';
 
 const StartConvSchema = z.object({
   awb: z.string().min(1),
@@ -14,10 +15,12 @@ const CustomerMsgSchema = z.object({
 
 /**
  * Exact automated evaluation test hooks required by the hackathon spec.
- * Enabled ONLY when ENABLE_EVAL_HOOKS=true.
+ * Enabled ONLY when ENABLE_EVAL_HOOKS=true (defaults to false in non-eval envs).
  *
- * - POST /api/eval/conversations        {"awb", "tms_api_key"} -> {"conversation_id", "messages": [{"text"}]}
+ * - POST /api/eval/conversations              {"awb", "tms_api_key"} -> {"conversation_id", "messages": [{"text"}]}
  * - POST /api/eval/conversations/:id/messages {"text"} -> {"messages": [{"text"}]}
+ *
+ * Never requires ops login. Never exposes tms_api_key in responses or logs.
  */
 export function createEvalRouter(orchestrator: AgentOrchestrator): Router {
   const router = Router();
@@ -48,8 +51,8 @@ export function createEvalRouter(orchestrator: AgentOrchestrator): Router {
         messages: result.messages.map((m) => ({ text: m.text })),
       });
     } catch (err: any) {
-      console.error('[eval/start] error:', err?.message || err);
-      res.status(502).json({ error: err?.message || 'Failed to start eval conversation' });
+      console.error('[eval/start] error:', maskPii(err?.message || 'unknown_error'));
+      res.status(502).json({ error: 'Failed to fetch NDR or start evaluation conversation for this AWB' });
     }
   });
 
@@ -66,7 +69,7 @@ export function createEvalRouter(orchestrator: AgentOrchestrator): Router {
         messages: result.messages.map((m) => ({ text: m.text })),
       });
     } catch (err: any) {
-      const msg = err?.message || 'Failed to process customer message';
+      const msg = maskPii(err?.message || 'Failed to process customer message');
       const status = /not found/i.test(msg) ? 404 : 502;
       console.error('[eval/message] error:', msg);
       res.status(status).json({ error: msg });
