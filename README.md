@@ -15,7 +15,7 @@ Dellivery ships for 2,000 D2C brands with ~18% COD first-attempt failures costin
 |---|---|---|
 | **M1** | Discovery note (`docs/discovery.md`, ≤ 2 pages) | Done |
 | **M2** | Resilient TMS client (28 rpm limiter, backoff+jitter, `Retry-After`, pagination, deterministic `Idempotency-Key`, read-after-write reconciliation) | Done |
-| **M3** | Multilingual conversation agent (`en`, `hinglish`, `hi`, `ta`) for all 5 NDR reasons, confirm-before-write, pincode check, 1× reminder, polite abuse close, off-topic redirect | Done |
+| **M3** | Multilingual conversation agent (`en`, `hinglish`, `hi`, `ta`) over WhatsApp-style **web chat simulator** (not Meta BSP) for all 5 NDR reasons, confirm-before-write, pincode check, 1× reminder, polite abuse close, off-topic redirect | Done (Simulated Channel) |
 | **M4** | Idempotent TMS write-back + immutable per-shipment timeline | Done |
 | **M5** | Live Ops Console (filters, conversation view, human takeover, metrics, ₹/rescued) | Done |
 | **M6** | Safety guardrails (PII masking in LLM prompts/logs, zero discount/refund promises, legal `STOP` opt-out) | Done |
@@ -23,7 +23,8 @@ Dellivery ships for 2,000 D2C brands with ~18% COD first-attempt failures costin
 | **G2** | Per-brand config (tone, allowed actions, languages, voice escalation) | Done |
 | **Bonus** | Pincode serviceability check before address write | Done (Live TMS) |
 | **Bonus** | Native Hindi (देवनागरी) & Tamil (தமிழ்) script replies | Done |
-| **Bonus** | Simulated outbound AI voice call escalation with audio preview | Done |
+| **Bonus** | Simulated outbound AI voice call escalation with audio preview (`mode: "simulated_demo"`) | Done (Simulated Demo) |
+| **Bonus** | Optional real Twilio outbound PSTN voice adapter (`server/voiceProvider.ts`, `ENABLE_REAL_VOICE=true`) | Blocked (Needs Twilio creds & allowlist) |
 
 ---
 
@@ -62,7 +63,7 @@ Enabled via `ENABLE_EVAL_HOOKS=true` (kept **exactly** as specified):
 **Prerequisites:** Node.js **≥ 22.5** (uses built-in `node:sqlite`, zero native builds).
 
 ```bash
-git clone <your-public-repo-url>
+git clone https://github.com/purvakharche21-cmd/dellivery-ndr-rescue.git
 cd dellivery-ndr-rescue
 npm install
 cp .env.example .env
@@ -96,10 +97,13 @@ npm run eval
 | `PORT` | `3001` | Express HTTP port |
 | `TMS_BASE_URL` | `https://d2fx6o52qv8n2b.cloudfront.net` | Hosted Dellivery TMS sandbox URL |
 | `TMS_API_KEY` | *(optional)* | Default tenant key for manual Ops Console sync; eval hooks always use the per-request `tms_api_key` |
-| `ENABLE_EVAL_HOOKS` | `true` | Enables `/api/eval/conversations` hooks |
+| `ENABLE_EVAL_HOOKS` | `false` | Enables `/api/eval/conversations` hooks (explicitly set to `true` in `render.yaml` for grading) |
+| `REQUIRE_OPS_AUTH` | `false` | `true` enforces strict bearer-session RBAC; `false` allows masked anonymous evaluator demo |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` | *(optional)* | Enables PII-masked LLM fallback for ambiguous unseen phrasing |
-| `ENABLE_TMS_POLLER` | `false` | Optional background paginated NDR poller |
+| `ENABLE_TMS_POLLER` | `false` | Optional resumable, paginated background NDR poller |
 | `REMINDER_DELAY_SECONDS` | `120` | Delay before sending the single polite reminder |
+
+*(See [`.env.example`](.env.example) for the complete list including `DB_PATH`, `TMS_WEBHOOK_SECRET`, `OPS_SESSION_SECRET`, `OPS_SESSION_TTL_HOURS`, `OPS_USERS_JSON`, `ENABLE_REAL_VOICE`, Twilio variables, `ALLOWED_VOICE_TEST_NUMBERS`, and INR cost parameters.)*
 
 ---
 
@@ -136,4 +140,4 @@ By default `REQUIRE_OPS_AUTH=false` so evaluators can open the live link directl
 ## AI Usage Log
 
 - **Development Assistant:** Google Antigravity (used for scaffolding TypeScript backend/frontend, writing multilingual NLU regex patterns, unit tests, and documentation; all pilot pack data analysis, TMS sandbox API verification, eval harness runs, and idempotency edge-case tests were executed and verified directly).
-- **Runtime AI:** Hybrid design — deterministic multilingual NLU handles structured delivery turns in sub-millisecond time at ~₹0.85/rescued shipment (well under finance's ₹10 cap), with an optional PII-masked Gemini/OpenAI fallback (`GEMINI_API_KEY` / `OPENAI_API_KEY`) strictly behind outbound safety guardrails.
+- **Runtime AI:** Hybrid design — deterministic multilingual NLU handles structured delivery turns in sub-millisecond time at **₹1.39/rescued shipment** estimated (`₹255 / 183` rescued across the 300-case eval; base per-conversation cost is `₹0.85`, well under finance's ₹10 cap), with an optional PII-masked Gemini/OpenAI fallback (`GEMINI_API_KEY` / `OPENAI_API_KEY`) strictly behind outbound safety guardrails.
